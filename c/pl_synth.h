@@ -51,7 +51,7 @@ extern "C" {
 #define PL_SYNTH_SAMPLERATE 44100
 #define PL_SYNTH_TAB_LEN 4096
 #define PL_SYNTH_TAB_SIZE (sizeof(float) * PL_SYNTH_TAB_LEN * 4)
-#define PL_SYNTH_NUM_SAMPLE_SLOTS 8
+#define PL_SYNTH_NUM_SAMPLE_SLOTS 32
 #define PL_SYNTH_SAMPLE_FIXED_RATE 1
 
 typedef struct {
@@ -97,8 +97,21 @@ typedef struct {
 	uint8_t note;
 } pl_synth_sound_t;
 
+// A pattern cell packs four byte-aligned fields. A plain note number is a
+// valid cell: all extension fields at 0 select the default behavior.
+//   bits  0- 7  note      0 = empty row
+//   bits  8-15  velocity  scales the note volume, 0 = full volume
+//   bits 16-23  offset    sample start position in 1/256ths of the sample
+//                         length; ignored for wavetable oscillators
+//   bits 24-31  duration  note gate length in rows, overriding the
+//                         instrument's envelope sustain in both directions;
+//                         0 = use the instrument envelope as-is
+#define PL_SYNTH_CELL(NOTE, VELOCITY, OFFSET, DURATION) \
+	((uint32_t)(NOTE) | ((uint32_t)(VELOCITY) << 8) | \
+	 ((uint32_t)(OFFSET) << 16) | ((uint32_t)(DURATION) << 24))
+
 typedef struct {
-	uint8_t notes[32];
+	uint32_t notes[32];
 } pl_synth_pattern_t;
 
 typedef struct {
@@ -238,7 +251,19 @@ static inline int pl_synth_clamp_s16(int v) {
 	return v;
 }
 
-static void pl_synth_gen(int16_t *samples, int write_pos, int row_len, int note, pl_synth_t *s) {
+static void pl_synth_gen(int16_t *samples, int write_pos, int row_len, uint32_t cell, pl_synth_t *s) {
+	int note = cell & 0xff;
+	int velocity = (cell >> 8) & 0xff;
+	int offset = (cell >> 16) & 0xff;
+	int duration = (cell >> 24) & 0xff;
+
+	float vel_amt = velocity ? velocity * (1.0f / 255.0f) : 1;
+	uint32_t env_sustain = duration
+		? ((uint32_t)duration * row_len > s->env_attack
+			? duration * row_len - s->env_attack
+			: 0)
+		: s->env_sustain;
+
 	float fx_pan_freq = powf(2, s->fx_pan_freq - 8) / row_len;
 	float lfo_freq = powf(2, s->lfo_freq - 8) / row_len;
 	
@@ -273,8 +298,10 @@ static void pl_synth_gen(int16_t *samples, int write_pos, int row_len, int note,
 		? 1.0 : osc0_freq / pl_synth_note_freq(osc0_smp->root_note, 8, 0, 0)) : 0;
 	double osc1_rate = osc1_smp ? ((osc1_smp->flags & PL_SYNTH_SAMPLE_FIXED_RATE)
 		? 1.0 : osc1_freq / pl_synth_note_freq(osc1_smp->root_note, 8, 0, 0)) : 0;
+	double osc0_off = osc0_smp ? offset * (double)osc0_smp->len * (1.0 / 256.0) : 0;
+	double osc1_off = osc1_smp ? offset * (double)osc1_smp->len * (1.0 / 256.0) : 0;
 
-	int num_samples = s->env_attack + s->env_sustain + s->env_release - 1;
+	int num_samples = s->env_attack + env_sustain + s->env_release - 1;
 	
 	for (int j = num_samples; j >= 0; j--) {
 		int k = j + write_pos;
@@ -291,14 +318,14 @@ static void pl_synth_gen(int16_t *samples, int write_pos, int row_len, int note,
 		if (j < s->env_attack) {
 			envelope = (float)j * inv_attack;
 		}
-		else if (j >= s->env_attack + s->env_sustain) {
-			envelope -= (float)(j - s->env_attack - s->env_sustain) * inv_release;
+		else if (j >= s->env_attack + env_sustain) {
+			envelope -= (float)(j - s->env_attack - env_sustain) * inv_release;
 		}
 
 		// Oscillator 1
 		if (osc0_is_smp) {
 			if (osc0_smp) {
-				sample += pl_synth_sample_read(osc0_smp, j * osc0_rate) * s->osc0_vol;
+				sample += pl_synth_sample_read(osc0_smp, j * osc0_rate + osc0_off) * s->osc0_vol;
 			}
 		}
 		else {
@@ -316,7 +343,7 @@ static void pl_synth_gen(int16_t *samples, int write_pos, int row_len, int note,
 		// Oscillator 2
 		if (osc1_is_smp) {
 			if (osc1_smp) {
-				sample += pl_synth_sample_read(osc1_smp, j * osc1_rate) * s->osc1_vol;
+				sample += pl_synth_sample_read(osc1_smp, j * osc1_rate + osc1_off) * s->osc1_vol;
 			}
 		}
 		else {
@@ -354,7 +381,7 @@ static void pl_synth_gen(int16_t *samples, int write_pos, int row_len, int note,
 
 		// Panning & master volume
 		temp_f = PL_SYNTH_TAB(0, k * fx_pan_freq) * pan_amt + 0.5f;
-		sample *= 78 * s->env_master;
+		sample *= 78 * s->env_master * vel_amt;
 
 
 		samples[k * 2 + 0] += sample * (1-temp_f);
@@ -401,14 +428,37 @@ int pl_synth_sound(pl_synth_sound_t *sound, int16_t *samples) {
 int pl_synth_song_len(pl_synth_song_t *song) {
 	int num_samples = 0;
 	for (int t = 0; t < song->num_tracks; t++) {
-		int track_samples = song->tracks[t].sequence_len * song->row_len * 32 +
-			pl_synth_instrument_len(&song->tracks[t].synth, song->row_len);
+		pl_synth_track_t *track = &song->tracks[t];
+
+		// Per-cell durations may extend a note's sustain beyond the
+		// instrument envelope; account for the longest one used
+		uint32_t max_gate = 0;
+		for (int si = 0; si < track->sequence_len; si++) {
+			int pi = track->sequence[si];
+			if (pi > 0) {
+				for (int row = 0; row < 32; row++) {
+					uint32_t gate = (track->patterns[pi-1].notes[row] >> 24) * song->row_len;
+					if (gate > max_gate) {
+						max_gate = gate;
+					}
+				}
+			}
+		}
+		uint32_t max_sustain = max_gate > track->synth.env_attack
+			? max_gate - track->synth.env_attack
+			: 0;
+		int sustain_ext = max_sustain > track->synth.env_sustain
+			? max_sustain - track->synth.env_sustain
+			: 0;
+
+		int track_samples = track->sequence_len * song->row_len * 32 +
+			pl_synth_instrument_len(&track->synth, song->row_len) + sustain_ext;
 
 		if (track_samples > num_samples) {
 			num_samples = track_samples;
 		}
 	}
-	
+
 	return num_samples;
 }
 
@@ -425,11 +475,11 @@ int pl_synth_song(pl_synth_song_t *song, int16_t *samples, int16_t *temp_samples
 			int write_pos = song->row_len * si * 32;
 			int pi = track->sequence[si];
 			if (pi > 0) {
-				unsigned char *pattern = track->patterns[pi-1].notes;
+				uint32_t *pattern = track->patterns[pi-1].notes;
 				for (int row = 0; row < 32; row++) {
-					int note = pattern[row];
-					if (note > 0) {
-						pl_synth_gen(temp_samples, write_pos, song->row_len, note, &track->synth);
+					uint32_t cell = pattern[row];
+					if (cell & 0xff) {
+						pl_synth_gen(temp_samples, write_pos, song->row_len, cell, &track->synth);
 					}
 					write_pos += song->row_len;
 				}

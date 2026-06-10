@@ -20,6 +20,8 @@ NATIVE_SRC=c/example.c c/pl_synth.h
 NATIVE_BIN=c/example
 SAMPLER_SRC=c/example_sampler.c c/pl_synth.h
 SAMPLER_BIN=c/example_sampler
+BREAKBEAT_SRC=c/example_breakbeat.c c/pl_synth.h
+BREAKBEAT_BIN=c/example_breakbeat
 
 .PHONY: all clean
 
@@ -48,6 +50,10 @@ $(NATIVE_BIN): $(NATIVE_SRC)
 # Target: Compiled sampler example; not part of `all`, as running it needs
 # sample wavs in samples/ that are not part of this repository
 $(SAMPLER_BIN): $(SAMPLER_SRC)
+	$(CC) $< $(CFLAGS) $(LDFLAGS) -o $@
+
+# Target: Compiled breakbeat example; needs sample wavs in samples/, see above
+$(BREAKBEAT_BIN): $(BREAKBEAT_SRC)
 	$(CC) $< $(CFLAGS) $(LDFLAGS) -o $@
 
 # Clean up generated files

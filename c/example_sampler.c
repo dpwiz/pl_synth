@@ -178,6 +178,12 @@ float *wav_load(const char *path, uint32_t *out_len) {
 // Note numbers: C3 = 123, C4 = 135, C5 = 147; a I-vi-IV-V in C, with quacks.
 // Waveforms: 4 = aah (looped), 5 = piano, 6 = guitar, 7 = ride (fixed rate),
 // 8 = quack, 9 = kick (fixed rate).
+//
+// Pattern cells use PL_SYNTH_CELL(note, velocity, offset, duration) where it
+// matters: the aah chords are held by per-note durations (the last one well
+// past the instrument envelope), the piano arps have velocity accents and a
+// soft hammerless variation via sample offset, the bass is choked staccato
+// and the quack fill fades out.
 
 pl_synth_song_t song = {
 	.row_len = 6615,
@@ -188,7 +194,12 @@ pl_synth_song_t song = {
 			.sequence_len = 8,
 			.sequence = (uint8_t[]){1,1,1,1,1,1,1,1},
 			.patterns = (pl_synth_pattern_t[]){
-				{.notes = {123,0,0,0,0,0,0,0,120,0,0,0,0,0,0,0,116,0,0,0,0,0,0,0,118}}
+				{.notes = {
+					PL_SYNTH_CELL(123,0,0,8),0,0,0,0,0,0,0,
+					PL_SYNTH_CELL(120,0,0,8),0,0,0,0,0,0,0,
+					PL_SYNTH_CELL(116,0,0,8),0,0,0,0,0,0,0,
+					PL_SYNTH_CELL(118,0,0,16)
+				}}
 			}
 		},
 		{ // piano arpeggios
@@ -196,15 +207,25 @@ pl_synth_song_t song = {
 			.sequence_len = 8,
 			.sequence = (uint8_t[]){0,1,1,1,1,1,1,1},
 			.patterns = (pl_synth_pattern_t[]){
-				{.notes = {135,0,139,0,142,0,147,0,132,0,135,0,139,0,144,0,128,0,132,0,135,0,140,0,130,0,134,0,137,0,142,0}}
+				{.notes = {
+					135,0,PL_SYNTH_CELL(139,150,0,0),0,PL_SYNTH_CELL(142,150,0,0),0,PL_SYNTH_CELL(147,100,0,0),0,
+					132,0,PL_SYNTH_CELL(135,150,0,0),0,PL_SYNTH_CELL(139,150,0,0),0,PL_SYNTH_CELL(144,100,0,0),0,
+					128,0,PL_SYNTH_CELL(132,150,0,0),0,PL_SYNTH_CELL(135,150,0,0),0,PL_SYNTH_CELL(140,100,0,0),0,
+					PL_SYNTH_CELL(130,0,96,0),0,PL_SYNTH_CELL(134,150,96,0),0,PL_SYNTH_CELL(137,150,96,0),0,PL_SYNTH_CELL(142,100,96,0),0
+				}}
 			}
 		},
 		{ // guitar bass, one octave down
-			.synth = {7,0,0,0,180,6,0,0,0,0,0,0,0,100,8000,15000,210},
+			.synth = {7,0,0,0,180,6,0,0,0,0,0,0,0,100,20000,15000,210},
 			.sequence_len = 8,
 			.sequence = (uint8_t[]){1,1,1,1,1,1,1,1},
 			.patterns = (pl_synth_pattern_t[]){
-				{.notes = {135,0,0,0,135,0,0,0,132,0,0,0,132,0,0,0,128,0,0,0,128,0,0,0,130,0,0,0,130,0,134,0}}
+				{.notes = {
+					135,0,0,0,PL_SYNTH_CELL(135,0,0,1),0,0,0,
+					132,0,0,0,PL_SYNTH_CELL(132,0,0,1),0,0,0,
+					128,0,0,0,PL_SYNTH_CELL(128,0,0,1),0,0,0,
+					130,0,0,0,PL_SYNTH_CELL(130,0,0,1),0,PL_SYNTH_CELL(134,180,0,1),0
+				}}
 			}
 		},
 		{ // ride cymbal on the offbeats, fixed rate: the note number doesn't
@@ -229,8 +250,15 @@ pl_synth_song_t song = {
 			.sequence_len = 8,
 			.sequence = (uint8_t[]){0,0,0,1,0,1,0,2},
 			.patterns = (pl_synth_pattern_t[]){
-				{.notes = {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,140,0,142,0,144,0,147,0}},
-				{.notes = {140,0,144,0,147,0,144,0,140,0,135,0,140,0,0,0,147,0,144,0,142,0,140,0,139,0,137,0,128,0,0,0}}
+				{.notes = {
+					0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+					140,0,PL_SYNTH_CELL(142,190,0,0),0,PL_SYNTH_CELL(144,140,0,0),0,PL_SYNTH_CELL(147,100,0,0),0
+				}},
+				{.notes = {
+					140,0,144,0,147,0,144,0,140,0,135,0,140,0,0,0,
+					PL_SYNTH_CELL(147,0,128,0),0,144,0,142,0,140,0,139,0,137,0,
+					PL_SYNTH_CELL(128,0,0,4),0,0,0
+				}}
 			}
 		}
 	}
