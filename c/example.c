@@ -101,6 +101,38 @@ pl_synth_song_t song = {
 	}
 };
 
+// A second song using sampler based instruments: track 1 plays sample slot 0
+// (osc0_waveform = 4), a looped pluck repitched around its root note 140;
+// track 2 plays sample slot 1 (osc0_waveform = 5), a one-shot noise drum
+// registered with PL_SYNTH_SAMPLE_FIXED_RATE so the note doesn't change its
+// pitch.
+
+pl_synth_song_t sample_song = {
+	.row_len = 8481,
+	.num_tracks = 2,
+	.tracks = (pl_synth_track_t[]){
+		{
+			.synth = {8,0,0,0,160,4,8,0,0,0,0,0,0,200,20000,15000,150,0,0,0,4,40},
+			.sequence_len = 2,
+			.sequence = (uint8_t[]){1,1},
+			.patterns = (pl_synth_pattern_t[]){
+				{.notes = {140,0,0,0,147,0,0,0,145,0,0,0,140,0,0,0,138,0,0,0,145,0,0,0,143,0,0,0,138}}
+			}
+		},
+		{
+			.synth = {8,0,0,0,255,5,8,0,0,0,0,0,0,50,3000,2000,180},
+			.sequence_len = 2,
+			.sequence = (uint8_t[]){1,1},
+			.patterns = (pl_synth_pattern_t[]){
+				{.notes = {140,0,0,0,140,0,0,0,140,0,0,0,140,0,140,0,140,0,0,0,140,0,0,0,140,0,0,0,140,0,140,140}}
+			}
+		}
+	}
+};
+
+#define PLUCK_LEN 32768
+#define DRUM_LEN 4096
+
 int main(int argc, char **argv) {
 	// Initialize the instrument lookup table
 	void *synth_tab = malloc(PL_SYNTH_TAB_SIZE);
@@ -118,14 +150,54 @@ int main(int argc, char **argv) {
 	// Generate
 	pl_synth_song(&song, output_samples, temp_samples);
 
-	// Temp buffer not needed anymore
-	free(temp_samples);
-
 	// Write the generated samples to example.wav
 	printf("writing example.wav\n");
 	wav_write("example.wav", output_samples, num_samples, 2, 44100);
 
+	free(temp_samples);
 	free(output_samples);
+
+	// Generate two samples for the sampler based song. Note 140 has a period
+	// of exactly 128 frames, so a loop region aligned to multiples of 128 is
+	// seamless.
+
+	// Slot 0: a pluck with a decaying 2nd harmonic, looped during sustain
+	float *pluck = malloc(PLUCK_LEN * sizeof(float));
+	float pluck_freq = pl_synth_note_freq(140, 8, 0, 0);
+	for (int i = 0; i < PLUCK_LEN; i++) {
+		float env = expf(-i / 6000.0f);
+		if (env < 0.3f) {
+			env = 0.3f;
+		}
+		pluck[i] = sinf(i * pluck_freq * 6.2831853f) * env
+			+ sinf(i * pluck_freq * 2 * 6.2831853f) * env * env * 0.4f;
+	}
+	pl_synth_set_sample(0, pluck, PLUCK_LEN, 140, 16384, 16384 + 1024, 0);
+
+	// Slot 1: a one-shot noise drum, played at a fixed rate regardless of note
+	float *drum = malloc(DRUM_LEN * sizeof(float));
+	for (int i = 0; i < DRUM_LEN; i++) {
+		drum[i] = ((rand() / (float)RAND_MAX) * 2.0f - 1.0f) * expf(-i / 500.0f);
+	}
+	pl_synth_set_sample(1, drum, DRUM_LEN, 128, 0, 0, PL_SYNTH_SAMPLE_FIXED_RATE);
+
+	num_samples = pl_synth_song_len(&sample_song);
+	printf("generating %d samples\n", num_samples);
+
+	buffer_size = num_samples * 2 * sizeof(int16_t);
+	output_samples = malloc(buffer_size);
+	temp_samples = malloc(buffer_size);
+
+	pl_synth_song(&sample_song, output_samples, temp_samples);
+
+	free(temp_samples);
+
+	printf("writing example_sampled.wav\n");
+	wav_write("example_sampled.wav", output_samples, num_samples, 2, 44100);
+
+	free(output_samples);
+	free(pluck);
+	free(drum);
 	free(synth_tab);
 
 	return 0;

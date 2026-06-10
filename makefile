@@ -18,6 +18,8 @@ WASM_JS=wasm/pl_synth_wasm.js
 WASM_JS_MIN=release/pl_synth_wasm.min.js
 NATIVE_SRC=c/example.c c/pl_synth.h
 NATIVE_BIN=c/example
+SAMPLER_SRC=c/example_sampler.c c/pl_synth.h
+SAMPLER_BIN=c/example_sampler
 
 .PHONY: all clean
 
@@ -41,6 +43,11 @@ $(WASM_TARGET): $(WASM_SRC)
 
 # Target: Compiled native example
 $(NATIVE_BIN): $(NATIVE_SRC)
+	$(CC) $< $(CFLAGS) $(LDFLAGS) -o $@
+
+# Target: Compiled sampler example; not part of `all`, as running it needs
+# sample wavs in samples/ that are not part of this repository
+$(SAMPLER_BIN): $(SAMPLER_SRC)
 	$(CC) $< $(CFLAGS) $(LDFLAGS) -o $@
 
 # Clean up generated files

@@ -51,6 +51,8 @@ extern "C" {
 #define PL_SYNTH_SAMPLERATE 44100
 #define PL_SYNTH_TAB_LEN 4096
 #define PL_SYNTH_TAB_SIZE (sizeof(float) * PL_SYNTH_TAB_LEN * 4)
+#define PL_SYNTH_NUM_SAMPLE_SLOTS 8
+#define PL_SYNTH_SAMPLE_FIXED_RATE 1
 
 typedef struct {
 	uint8_t osc0_oct;
@@ -112,10 +114,34 @@ typedef struct {
 	pl_synth_track_t *tracks;
 } pl_synth_song_t;
 
+typedef struct {
+	float *data;         // mono float frames in [-1,1], owned by the caller
+	uint32_t len;        // number of frames
+	uint32_t loop_start; // loop region [loop_start, loop_end), in frames
+	uint32_t loop_end;   // loop active if loop_end > loop_start, else one-shot
+	uint8_t root_note;   // note at which the sample plays at rate 1.0 (oct 8, det 0)
+	uint8_t flags;       // PL_SYNTH_SAMPLE_FIXED_RATE: always rate 1.0 (drums)
+} pl_synth_sample_t;
+
 // Initialize the lookup table for all instruments. This needs to be done only
 // once. The table will be written to the memory pointed to by tab_buffer, which
 // must be PL_SYNTH_TAB_LEN elements long or PL_SYNTH_TAB_SIZE bytes in size.
 void pl_synth_init(float *tab_buffer);
+
+// Register sample data for slot idx (0 to PL_SYNTH_NUM_SAMPLE_SLOTS-1). An
+// instrument plays this sample by setting osc0_waveform or osc1_waveform to
+// 4 + idx. data points to len mono float frames in [-1,1] and must remain
+// valid for as long as sounds are generated; pass NULL to clear the slot.
+// root_note is the note at which the sample plays back unchanged (assuming
+// instrument oct 8, det 0, detune 0). If loop_end > loop_start, the region
+// [loop_start, loop_end) repeats for the remainder of the envelope; otherwise
+// playback is one-shot and silent past the end. loop_end is clamped to len.
+// With PL_SYNTH_SAMPLE_FIXED_RATE in flags, the sample always plays at its
+// original rate regardless of note (e.g. for drums); root_note is then
+// ignored. For oscillators playing a sample, lfo_osc_freq and osc*_xenv have
+// no effect.
+void pl_synth_set_sample(int idx, float *data, uint32_t len, uint8_t root_note,
+	uint32_t loop_start, uint32_t loop_end, uint8_t flags);
 
 // Determine the number of samples needed for one channel of a particular sound
 // effect.
@@ -145,12 +171,13 @@ int pl_synth_song(pl_synth_song_t *song, int16_t *samples, int16_t *temp_samples
 
 #ifdef PL_SYNTH_IMPLEMENTATION
 
-#include <math.h> // powf, sinf, logf, ceilf
+#include <math.h> // powf, sinf, logf, ceilf, fmod
 
 #define PL_SYNTH_TAB_MASK (PL_SYNTH_TAB_LEN-1)
 #define PL_SYNTH_TAB(WAVEFORM, K) pl_synth_tab[WAVEFORM][((int)((K) * PL_SYNTH_TAB_LEN)) & PL_SYNTH_TAB_MASK]
 
 static float *pl_synth_tab[4];
+static pl_synth_sample_t pl_synth_samples[PL_SYNTH_NUM_SAMPLE_SLOTS];
 static uint32_t pl_synth_rand = 0xd8f554a5;
 
 void pl_synth_init(float *tab_buffer) {
@@ -178,8 +205,29 @@ void pl_synth_init(float *tab_buffer) {
 	} 
 }
 
+void pl_synth_set_sample(int idx, float *data, uint32_t len, uint8_t root_note,
+	uint32_t loop_start, uint32_t loop_end, uint8_t flags
+) {
+	if (idx < 0 || idx >= PL_SYNTH_NUM_SAMPLE_SLOTS) { return; }
+	if (loop_end > len) { loop_end = len; }
+	if (loop_start >= loop_end) { loop_start = loop_end = 0; }
+	pl_synth_samples[idx] = (pl_synth_sample_t){data, len, loop_start, loop_end, root_note, flags};
+}
+
 static inline float pl_synth_note_freq(int n, int oct, int semi, int detune) {
 	return (0.00390625 * powf(1.059463094, n - 128 + (oct - 8) * 12 + semi)) * (1.0f + 0.0008f * detune);
+}
+
+static inline float pl_synth_sample_read(pl_synth_sample_t *smp, double pos) {
+	uint32_t end = smp->loop_end > smp->loop_start ? smp->loop_end : smp->len;
+	if (smp->loop_end > smp->loop_start && pos >= smp->loop_end) {
+		pos = smp->loop_start + fmod(pos - smp->loop_start, (double)(smp->loop_end - smp->loop_start));
+	}
+	uint32_t i0 = (uint32_t)pos;
+	if (i0 >= smp->len) { return 0; }
+	uint32_t i1 = i0 + 1;
+	if (i1 >= end) { i1 = smp->loop_end > smp->loop_start ? smp->loop_start : i0; }
+	return smp->data[i0] + (smp->data[i1] - smp->data[i0]) * (float)(pos - i0);
 }
 
 static inline int pl_synth_clamp_s16(int v) {
@@ -213,6 +261,19 @@ static void pl_synth_gen(int16_t *samples, int write_pos, int row_len, int note,
 	float osc0_freq = pl_synth_note_freq(note, s->osc0_oct, s->osc0_det, s->osc0_detune);
 	float osc1_freq = pl_synth_note_freq(note, s->osc1_oct, s->osc1_det, s->osc1_detune);
 
+	int osc0_is_smp = s->osc0_waveform >= 4;
+	int osc1_is_smp = s->osc1_waveform >= 4;
+	pl_synth_sample_t *osc0_smp = osc0_is_smp && s->osc0_waveform - 4 < PL_SYNTH_NUM_SAMPLE_SLOTS
+		? &pl_synth_samples[s->osc0_waveform - 4] : NULL;
+	pl_synth_sample_t *osc1_smp = osc1_is_smp && s->osc1_waveform - 4 < PL_SYNTH_NUM_SAMPLE_SLOTS
+		? &pl_synth_samples[s->osc1_waveform - 4] : NULL;
+	if (osc0_smp && !osc0_smp->data) { osc0_smp = NULL; }
+	if (osc1_smp && !osc1_smp->data) { osc1_smp = NULL; }
+	double osc0_rate = osc0_smp ? ((osc0_smp->flags & PL_SYNTH_SAMPLE_FIXED_RATE)
+		? 1.0 : osc0_freq / pl_synth_note_freq(osc0_smp->root_note, 8, 0, 0)) : 0;
+	double osc1_rate = osc1_smp ? ((osc1_smp->flags & PL_SYNTH_SAMPLE_FIXED_RATE)
+		? 1.0 : osc1_freq / pl_synth_note_freq(osc1_smp->root_note, 8, 0, 0)) : 0;
+
 	int num_samples = s->env_attack + s->env_sustain + s->env_release - 1;
 	
 	for (int j = num_samples; j >= 0; j--) {
@@ -235,23 +296,37 @@ static void pl_synth_gen(int16_t *samples, int write_pos, int row_len, int note,
 		}
 
 		// Oscillator 1
-		temp_f = osc0_freq;
-		if (s->lfo_osc_freq) {
-			temp_f *= lfor;
+		if (osc0_is_smp) {
+			if (osc0_smp) {
+				sample += pl_synth_sample_read(osc0_smp, j * osc0_rate) * s->osc0_vol;
+			}
 		}
-		if (s->osc0_xenv) {
-			temp_f *= envelope * envelope;
+		else {
+			temp_f = osc0_freq;
+			if (s->lfo_osc_freq) {
+				temp_f *= lfor;
+			}
+			if (s->osc0_xenv) {
+				temp_f *= envelope * envelope;
+			}
+			osc0_pos += temp_f;
+			sample += PL_SYNTH_TAB(s->osc0_waveform, osc0_pos) * s->osc0_vol;
 		}
-		osc0_pos += temp_f;
-		sample += PL_SYNTH_TAB(s->osc0_waveform, osc0_pos) * s->osc0_vol;
 
 		// Oscillator 2
-		temp_f = osc1_freq;
-		if (s->osc1_xenv) {
-			temp_f *= envelope * envelope;
+		if (osc1_is_smp) {
+			if (osc1_smp) {
+				sample += pl_synth_sample_read(osc1_smp, j * osc1_rate) * s->osc1_vol;
+			}
 		}
-		osc1_pos += temp_f;
-		sample += PL_SYNTH_TAB(s->osc1_waveform, osc1_pos) * s->osc1_vol;
+		else {
+			temp_f = osc1_freq;
+			if (s->osc1_xenv) {
+				temp_f *= envelope * envelope;
+			}
+			osc1_pos += temp_f;
+			sample += PL_SYNTH_TAB(s->osc1_waveform, osc1_pos) * s->osc1_vol;
+		}
 
 		// Noise oscillator
 		if (noise_vol) {
