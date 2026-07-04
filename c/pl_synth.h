@@ -48,10 +48,33 @@ extern "C" {
 #endif
 
 #include <stdint.h>
-#define PL_SYNTH_SAMPLERATE 44100
-#define PL_SYNTH_TAB_LEN 4096
+
+// Compile-time defaults. Override any of these by defining them before
+// including this header (in the same file that defines
+// PL_SYNTH_IMPLEMENTATION). Note that env_attack/env_sustain/env_release and
+// row_len are specified in samples, so their wall-clock duration follows
+// PL_SYNTH_SAMPLERATE; note pitch is samplerate-compensated and stays put.
+
+#ifndef PL_SYNTH_SAMPLERATE
+	#define PL_SYNTH_SAMPLERATE 44100
+#endif
+
+// Must be a power of two
+#ifndef PL_SYNTH_TAB_LEN
+	#define PL_SYNTH_TAB_LEN 4096
+#endif
+
+#ifndef PL_SYNTH_NUM_SAMPLE_SLOTS
+	#define PL_SYNTH_NUM_SAMPLE_SLOTS 32
+#endif
+
+// Default (and maximum) number of rows in a pattern; tracks may choose to
+// play fewer rows per pattern, see pl_synth_track_t
+#ifndef PL_SYNTH_PATTERN_ROWS
+	#define PL_SYNTH_PATTERN_ROWS 32
+#endif
+
 #define PL_SYNTH_TAB_SIZE (sizeof(float) * PL_SYNTH_TAB_LEN * 4)
-#define PL_SYNTH_NUM_SAMPLE_SLOTS 32
 #define PL_SYNTH_SAMPLE_FIXED_RATE 1
 
 typedef struct {
@@ -111,7 +134,7 @@ typedef struct {
 	 ((uint32_t)(OFFSET) << 16) | ((uint32_t)(DURATION) << 24))
 
 typedef struct {
-	uint32_t notes[32];
+	uint32_t notes[PL_SYNTH_PATTERN_ROWS];
 } pl_synth_pattern_t;
 
 typedef struct {
@@ -119,6 +142,12 @@ typedef struct {
 	uint32_t sequence_len;
 	uint8_t *sequence;
 	pl_synth_pattern_t *patterns;
+
+	// Number of rows played per pattern before advancing to the next sequence
+	// position; 0 = PL_SYNTH_PATTERN_ROWS. Values above PL_SYNTH_PATTERN_ROWS
+	// are clamped. Tracks with different pattern_rows advance through their
+	// sequences at different rates, allowing polymetric arrangements.
+	uint32_t pattern_rows;
 } pl_synth_track_t;
 
 typedef struct {
@@ -228,7 +257,9 @@ void pl_synth_set_sample(int idx, float *data, uint32_t len, uint8_t root_note,
 }
 
 static inline float pl_synth_note_freq(int n, int oct, int semi, int detune) {
-	return (0.00390625 * powf(1.059463094, n - 128 + (oct - 8) * 12 + semi)) * (1.0f + 0.0008f * detune);
+	// 0.00390625 is the reference phase increment per sample at 44100 hz;
+	// scale it so the same note yields the same pitch at any samplerate
+	return ((0.00390625 * 44100.0 / PL_SYNTH_SAMPLERATE) * powf(1.059463094, n - 128 + (oct - 8) * 12 + semi)) * (1.0f + 0.0008f * detune);
 }
 
 static inline float pl_synth_sample_read(pl_synth_sample_t *smp, double pos) {
@@ -425,10 +456,17 @@ int pl_synth_sound(pl_synth_sound_t *sound, int16_t *samples) {
 	return len;
 }
 
+static inline int pl_synth_track_rows(pl_synth_track_t *track) {
+	return track->pattern_rows == 0 || track->pattern_rows > PL_SYNTH_PATTERN_ROWS
+		? PL_SYNTH_PATTERN_ROWS
+		: track->pattern_rows;
+}
+
 int pl_synth_song_len(pl_synth_song_t *song) {
 	int num_samples = 0;
 	for (int t = 0; t < song->num_tracks; t++) {
 		pl_synth_track_t *track = &song->tracks[t];
+		int rows = pl_synth_track_rows(track);
 
 		// Per-cell durations may extend a note's sustain beyond the
 		// instrument envelope; account for the longest one used
@@ -436,7 +474,7 @@ int pl_synth_song_len(pl_synth_song_t *song) {
 		for (int si = 0; si < track->sequence_len; si++) {
 			int pi = track->sequence[si];
 			if (pi > 0) {
-				for (int row = 0; row < 32; row++) {
+				for (int row = 0; row < rows; row++) {
 					uint32_t gate = (track->patterns[pi-1].notes[row] >> 24) * song->row_len;
 					if (gate > max_gate) {
 						max_gate = gate;
@@ -451,7 +489,7 @@ int pl_synth_song_len(pl_synth_song_t *song) {
 			? max_sustain - track->synth.env_sustain
 			: 0;
 
-		int track_samples = track->sequence_len * song->row_len * 32 +
+		int track_samples = track->sequence_len * song->row_len * rows +
 			pl_synth_instrument_len(&track->synth, song->row_len) + sustain_ext;
 
 		if (track_samples > num_samples) {
@@ -469,14 +507,15 @@ int pl_synth_song(pl_synth_song_t *song, int16_t *samples, int16_t *temp_samples
 
 	for (int t = 0; t < song->num_tracks; t++) {
 		pl_synth_track_t *track = &song->tracks[t];
+		int rows = pl_synth_track_rows(track);
 		memset(temp_samples, 0, sizeof(int16_t) * len_2);
 
 		for (int si = 0; si < track->sequence_len; si++) {
-			int write_pos = song->row_len * si * 32;
+			int write_pos = song->row_len * si * rows;
 			int pi = track->sequence[si];
 			if (pi > 0) {
 				uint32_t *pattern = track->patterns[pi-1].notes;
-				for (int row = 0; row < 32; row++) {
+				for (int row = 0; row < rows; row++) {
 					uint32_t cell = pattern[row];
 					if (cell & 0xff) {
 						pl_synth_gen(temp_samples, write_pos, song->row_len, cell, &track->synth);
