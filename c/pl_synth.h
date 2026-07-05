@@ -76,6 +76,7 @@ extern "C" {
 
 #define PL_SYNTH_TAB_SIZE (sizeof(float) * PL_SYNTH_TAB_LEN * 4)
 #define PL_SYNTH_SAMPLE_FIXED_RATE 1
+#define PL_SYNTH_SAMPLE_REVERSE 2
 
 typedef struct {
 	uint8_t osc0_oct;
@@ -194,8 +195,10 @@ void pl_synth_init(float *tab_buffer);
 // playback is one-shot and silent past the end. loop_end is clamped to len.
 // With PL_SYNTH_SAMPLE_FIXED_RATE in flags, the sample always plays at its
 // original rate regardless of note (e.g. for drums); root_note is then
-// ignored. For oscillators playing a sample, lfo_osc_freq and osc*_xenv have
-// no effect.
+// ignored. PL_SYNTH_SAMPLE_REVERSE plays the sample back-to-front (reversed
+// cymbals, risers); loop points then apply in the reversed coordinates.
+// For oscillators playing a sample, lfo_osc_freq and osc*_xenv have no
+// effect.
 void pl_synth_set_sample(int idx, float *data, uint32_t len, uint8_t root_note,
 	uint32_t loop_start, uint32_t loop_end, uint8_t flags);
 
@@ -277,6 +280,12 @@ static inline float pl_synth_note_freq(int n, int oct, int semi, int detune) {
 }
 
 static inline float pl_synth_sample_read(pl_synth_sample_t *smp, double pos) {
+	if (smp->flags & PL_SYNTH_SAMPLE_REVERSE) {
+		// play back-to-front; loop points are interpreted in the reversed
+		// coordinate space
+		pos = (double)smp->len - 1.0 - pos;
+		if (pos < 0) { return 0; }
+	}
 	uint32_t end = smp->loop_end > smp->loop_start ? smp->loop_end : smp->len;
 	if (smp->loop_end > smp->loop_start && pos >= smp->loop_end) {
 		pos = smp->loop_start + fmod(pos - smp->loop_start, (double)(smp->loop_end - smp->loop_start));
