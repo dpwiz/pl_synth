@@ -118,7 +118,9 @@ typedef struct {
 typedef struct {
 	pl_synth_t synth;
 	uint32_t row_len;
-	uint8_t note;
+	// a plain note number, or a full PL_SYNTH_CELL() to render the sound
+	// with velocity, offset/glide and duration applied
+	uint32_t note;
 } pl_synth_sound_t;
 
 // A pattern cell packs four byte-aligned fields. A plain note number is a
@@ -497,7 +499,15 @@ static int pl_synth_instrument_len(pl_synth_t *synth, int row_len) {
 }
 
 int pl_synth_sound_len(pl_synth_sound_t *sound) {
-	return pl_synth_instrument_len(&sound->synth, sound->row_len);
+	int len = pl_synth_instrument_len(&sound->synth, sound->row_len);
+	uint32_t duration = (sound->note >> 24) & 0xff;
+	if (duration) {
+		uint32_t sustain = duration * sound->row_len > sound->synth.env_attack
+			? duration * sound->row_len - sound->synth.env_attack
+			: 0;
+		len += (int)sustain - (int)sound->synth.env_sustain;
+	}
+	return len;
 }
 
 int pl_synth_sound(pl_synth_sound_t *sound, int16_t *samples) {
