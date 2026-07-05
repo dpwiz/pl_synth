@@ -294,7 +294,25 @@ static inline float pl_synth_sample_read(pl_synth_sample_t *smp, double pos) {
 	if (i0 >= smp->len) { return 0; }
 	uint32_t i1 = i0 + 1;
 	if (i1 >= end) { i1 = smp->loop_end > smp->loop_start ? smp->loop_start : i0; }
-	return smp->data[i0] + (smp->data[i1] - smp->data[i0]) * (float)(pos - i0);
+	float v = smp->data[i0] + (smp->data[i1] - smp->data[i0]) * (float)(pos - i0);
+
+	// crossfade the tail of the loop region with the material leading into
+	// loop_start, so arbitrary loop points wrap without a click. Fades up to
+	// 64 samples, limited by what exists before loop_start.
+	if (smp->loop_end > smp->loop_start) {
+		uint32_t span = smp->loop_end - smp->loop_start;
+		uint32_t xf = span >> 2;
+		if (xf > 64) { xf = 64; }
+		if (xf > smp->loop_start) { xf = smp->loop_start; }
+		if (xf && pos >= (double)(smp->loop_end - xf)) {
+			float t = (float)((pos - (smp->loop_end - xf)) / xf);
+			double ppos = pos - span;
+			uint32_t p0 = (uint32_t)ppos;
+			float pv = smp->data[p0] + (smp->data[p0 + 1] - smp->data[p0]) * (float)(ppos - p0);
+			v += (pv - v) * t;
+		}
+	}
+	return v;
 }
 
 static inline int pl_synth_clamp_s16(int v) {
