@@ -11,12 +11,25 @@ Based on Sonant, published under the Creative Commons Public License
 #include <stdint.h>
 
 #define PL_SYNTH_SAMPLERATE 44100
+#define PL_SYNTH_NUM_SAMPLE_SLOTS 32
+#define PL_SYNTH_SAMPLE_FIXED_RATE 1
 #define PL_SYNTH_TAB_LEN 4096
 #define PL_SYNTH_TAB_MASK (PL_SYNTH_TAB_LEN-1)
 #define PL_SYNTH_TAB(WAVEFORM, K) tab[WAVEFORM][((int)((K) * PL_SYNTH_TAB_LEN)) & PL_SYNTH_TAB_MASK]
 
 static uint32_t rand_state = 0xd8f554a5;
 static float tab[4][PL_SYNTH_TAB_LEN];
+
+typedef struct {
+	float *data;
+	uint32_t len;
+	uint32_t loop_start;
+	uint32_t loop_end;
+	uint8_t root_note;
+	uint8_t flags;
+} sample_t;
+
+static sample_t samples[PL_SYNTH_NUM_SAMPLE_SLOTS];
 
 extern float __attribute__((import_module("env"), import_name("sin")))
 js_sinf(float v);
@@ -25,7 +38,32 @@ extern float __attribute__((import_module("env"), import_name("pow")))
 js_powf(float base, float exp);
 
 static inline float note_freq(int n, int oct, int semi, int detune) {
-	return (0.00390625 * js_powf(1.059463094, n - 128 + (oct - 8) * 12 + semi)) * (1.0f + 0.0008f * detune);
+	// 0.00390625 is the phase increment per sample at 44100 hz; scale so the
+	// same note yields the same pitch at any samplerate
+	return ((0.00390625 * 44100.0 / PL_SYNTH_SAMPLERATE) * js_powf(1.059463094, n - 128 + (oct - 8) * 12 + semi)) * (1.0f + 0.0008f * detune);
+}
+
+void set_sample(int idx, float *data, uint32_t len, uint8_t root_note,
+	uint32_t loop_start, uint32_t loop_end, uint8_t flags
+) {
+	if (idx < 0 || idx >= PL_SYNTH_NUM_SAMPLE_SLOTS) { return; }
+	if (loop_end > len) { loop_end = len; }
+	if (loop_start >= loop_end) { loop_start = loop_end = 0; }
+	samples[idx] = (sample_t){data, len, loop_start, loop_end, root_note, flags};
+}
+
+static inline float sample_read(sample_t *smp, double pos) {
+	uint32_t end = smp->loop_end > smp->loop_start ? smp->loop_end : smp->len;
+	if (smp->loop_end > smp->loop_start && pos >= smp->loop_end) {
+		double span = (double)(smp->loop_end - smp->loop_start);
+		double rel = pos - smp->loop_start;
+		pos = smp->loop_start + (rel - span * (double)(uint64_t)(rel / span));
+	}
+	uint32_t i0 = (uint32_t)pos;
+	if (i0 >= smp->len) { return 0; }
+	uint32_t i1 = i0 + 1;
+	if (i1 >= end) { i1 = smp->loop_end > smp->loop_start ? smp->loop_start : i0; }
+	return smp->data[i0] + (smp->data[i1] - smp->data[i0]) * (float)(pos - i0);
 }
 
 void init() {
@@ -45,7 +83,7 @@ void gen(
 	int write_pos,
 
 	int row_len,
-	uint8_t note,
+	uint32_t cell,
 
 	uint8_t osc0_oct,
 	uint8_t osc0_det,
@@ -82,6 +120,20 @@ void gen(
 	uint8_t lfo_amt_p,
 	uint8_t lfo_waveform
 ) {
+	// A pattern cell packs note | velocity << 8 | offset << 16 | duration << 24;
+	// a plain note number is a valid cell (see c/pl_synth.h)
+	int note = cell & 0xff;
+	int velocity = (cell >> 8) & 0xff;
+	int offset = (cell >> 16) & 0xff;
+	int duration = (cell >> 24) & 0xff;
+
+	float vel_amt = velocity ? velocity * (1.0f / 255.0f) : 1;
+	if (duration) {
+		env_sustain = (uint32_t)duration * row_len > env_attack
+			? duration * row_len - env_attack
+			: 0;
+	}
+
 	float fx_pan_freq = js_powf(2, fx_pan_freq_p - 8) / row_len;
 	float lfo_freq = js_powf(2, lfo_freq_p - 8) / row_len;
 	
@@ -103,6 +155,21 @@ void gen(
 
 	float osc0_freq = note_freq(note, osc0_oct, osc0_det, osc0_detune);
 	float osc1_freq = note_freq(note, osc1_oct, osc1_det, osc1_detune);
+
+	int osc0_is_smp = osc0_waveform >= 4;
+	int osc1_is_smp = osc1_waveform >= 4;
+	sample_t *osc0_smp = osc0_is_smp && osc0_waveform - 4 < PL_SYNTH_NUM_SAMPLE_SLOTS
+		? &samples[osc0_waveform - 4] : 0;
+	sample_t *osc1_smp = osc1_is_smp && osc1_waveform - 4 < PL_SYNTH_NUM_SAMPLE_SLOTS
+		? &samples[osc1_waveform - 4] : 0;
+	if (osc0_smp && !osc0_smp->data) { osc0_smp = 0; }
+	if (osc1_smp && !osc1_smp->data) { osc1_smp = 0; }
+	double osc0_rate = osc0_smp ? ((osc0_smp->flags & PL_SYNTH_SAMPLE_FIXED_RATE)
+		? 1.0 : osc0_freq / note_freq(osc0_smp->root_note, 8, 0, 0)) : 0;
+	double osc1_rate = osc1_smp ? ((osc1_smp->flags & PL_SYNTH_SAMPLE_FIXED_RATE)
+		? 1.0 : osc1_freq / note_freq(osc1_smp->root_note, 8, 0, 0)) : 0;
+	double osc0_off = osc0_smp ? offset * (double)osc0_smp->len * (1.0 / 256.0) : 0;
+	double osc1_off = osc1_smp ? offset * (double)osc1_smp->len * (1.0 / 256.0) : 0;
 
 	int num_samples = env_attack + env_sustain + env_release - 1;
 	
@@ -126,23 +193,37 @@ void gen(
 		}
 
 		// Oscillator 1
-		temp_f = osc0_freq;
-		if (lfo_osc0_freq) {
-			temp_f *= lfor;
+		if (osc0_is_smp) {
+			if (osc0_smp) {
+				sample += sample_read(osc0_smp, j * osc0_rate + osc0_off) * osc0_vol;
+			}
 		}
-		if (osc0_xenv) {
-			temp_f *= envelope * envelope;
+		else {
+			temp_f = osc0_freq;
+			if (lfo_osc0_freq) {
+				temp_f *= lfor;
+			}
+			if (osc0_xenv) {
+				temp_f *= envelope * envelope;
+			}
+			osc0_pos += temp_f;
+			sample += PL_SYNTH_TAB(osc0_waveform, osc0_pos) * osc0_vol;
 		}
-		osc0_pos += temp_f;
-		sample += PL_SYNTH_TAB(osc0_waveform, osc0_pos) * osc0_vol;
 
 		// Oscillator 2
-		temp_f = osc1_freq;
-		if (osc1_xenv) {
-			temp_f *= envelope * envelope;
+		if (osc1_is_smp) {
+			if (osc1_smp) {
+				sample += sample_read(osc1_smp, j * osc1_rate + osc1_off) * osc1_vol;
+			}
 		}
-		osc1_pos += temp_f;
-		sample += PL_SYNTH_TAB(osc1_waveform, osc1_pos) * osc1_vol;
+		else {
+			temp_f = osc1_freq;
+			if (osc1_xenv) {
+				temp_f *= envelope * envelope;
+			}
+			osc1_pos += temp_f;
+			sample += PL_SYNTH_TAB(osc1_waveform, osc1_pos) * osc1_vol;
+		}
 
 		// Noise oscillator
 		if (noise_vol) {
@@ -170,7 +251,7 @@ void gen(
 
 		// Panning & master volume
 		temp_f = PL_SYNTH_TAB(0, k * fx_pan_freq) * pan_amt + 0.5f;
-		sample *= 0.00238f * env_master;
+		sample *= 0.00238f * env_master * vel_amt;
 
 		samples_l[k] += (sample * (1-temp_f));
 		samples_r[k] += (sample * temp_f);
