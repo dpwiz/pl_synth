@@ -124,8 +124,11 @@ typedef struct {
 // valid cell: all extension fields at 0 select the default behavior.
 //   bits  0- 7  note      0 = empty row
 //   bits  8-15  velocity  scales the note volume, 0 = full volume
-//   bits 16-23  offset    sample start position in 1/256ths of the sample
-//                         length; ignored for wavetable oscillators
+//   bits 16-23  offset    for sample oscillators: start position in 1/256ths
+//                         of the sample length. For wavetable oscillators: a
+//                         signed pitch-glide start in quarter-semitones - the
+//                         note begins offset/4 semitones away and slides to
+//                         its pitch across the attack (303-style portamento)
 //   bits 24-31  duration  note gate length in rows, overriding the
 //                         instrument's envelope sustain in both directions;
 //                         0 = use the instrument envelope as-is
@@ -345,6 +348,16 @@ static void pl_synth_gen(int16_t *samples, int write_pos, int row_len, uint32_t 
 	double osc0_off = osc0_smp ? offset * (double)osc0_smp->len * (1.0 / 256.0) : 0;
 	double osc1_off = osc1_smp ? offset * (double)osc1_smp->len * (1.0 / 256.0) : 0;
 
+	// wavetable pitch glide: start offset/4 semitones away, slide to the note
+	// across the attack. The loop below runs backwards in time, so the glide
+	// factor multiplies up from 1 (post-attack) to its start value at j = 0.
+	float glide = 1;
+	float glide_step = 1;
+	if (offset && s->env_attack && (!osc0_is_smp || !osc1_is_smp)) {
+		float glide_start = powf(1.059463094f, (int8_t)offset * 0.25f);
+		glide_step = powf(glide_start, 1.0f / (float)s->env_attack);
+	}
+
 	int num_samples = s->env_attack + env_sustain + s->env_release - 1;
 	
 	for (int j = num_samples; j >= 0; j--) {
@@ -361,6 +374,7 @@ static void pl_synth_gen(int16_t *samples, int write_pos, int row_len, uint32_t 
 		// Envelope
 		if (j < s->env_attack) {
 			envelope = (float)j * inv_attack;
+			glide *= glide_step;
 		}
 		else if (j >= s->env_attack + env_sustain) {
 			envelope -= (float)(j - s->env_attack - env_sustain) * inv_release;
@@ -373,7 +387,7 @@ static void pl_synth_gen(int16_t *samples, int write_pos, int row_len, uint32_t 
 			}
 		}
 		else {
-			temp_f = osc0_freq;
+			temp_f = osc0_freq * glide;
 			if (s->lfo_osc_freq) {
 				temp_f *= lfor;
 			}
@@ -391,7 +405,7 @@ static void pl_synth_gen(int16_t *samples, int write_pos, int row_len, uint32_t 
 			}
 		}
 		else {
-			temp_f = osc1_freq;
+			temp_f = osc1_freq * glide;
 			if (s->osc1_xenv) {
 				temp_f *= envelope * envelope;
 			}
