@@ -310,7 +310,9 @@ static void pl_synth_gen(int16_t *samples, int write_pos, int row_len, uint32_t 
 	float high = 0;
 
 	float inv_attack = 1.0f / s->env_attack;
-	float inv_release = 1.0f / s->env_release;
+	// env_release = 1 would yield 0 * inf = NaN on the first release sample;
+	// treat it as instantaneous instead
+	float inv_release = s->env_release > 1 ? 1.0f / s->env_release : 1.0f;
 	float lfo_amt = s->lfo_amt / 512.0f;
 	float pan_amt = s->fx_pan_amt / 512.0f;
 
@@ -431,7 +433,10 @@ static void pl_synth_apply_delay(int16_t *samples, int len, int shift, float amo
 
 static int pl_synth_instrument_len(pl_synth_t *synth, int row_len) {
 	int delay_shift = (synth->fx_delay_time * row_len) / 2;
-	float delay_amount = synth->fx_delay_amt / 255.0;
+	// fx_delay_amt = 255 is unity feedback; clamp so the estimated decay
+	// to -20 dB stays finite instead of dividing by log(1) = 0
+	int delay_amt = synth->fx_delay_amt > 254 ? 254 : synth->fx_delay_amt;
+	float delay_amount = delay_amt / 255.0;
 	float delay_iter = ceilf(logf(0.1) / logf(delay_amount));
 	return synth->env_attack + 
 		synth->env_sustain + 
