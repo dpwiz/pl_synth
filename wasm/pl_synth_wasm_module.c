@@ -13,11 +13,13 @@ Based on Sonant, published under the Creative Commons Public License
 #define PL_SYNTH_SAMPLERATE 44100
 #define PL_SYNTH_NUM_SAMPLE_SLOTS 32
 #define PL_SYNTH_SAMPLE_FIXED_RATE 1
+#define PL_SYNTH_SAMPLE_REVERSE 2
 #define PL_SYNTH_TAB_LEN 4096
 #define PL_SYNTH_TAB_MASK (PL_SYNTH_TAB_LEN-1)
 #define PL_SYNTH_TAB(WAVEFORM, K) tab[WAVEFORM][((int)((K) * PL_SYNTH_TAB_LEN)) & PL_SYNTH_TAB_MASK]
 
 static uint32_t rand_state = 0xd8f554a5;
+static int det_noise = 0;
 static float tab[4][PL_SYNTH_TAB_LEN];
 
 typedef struct {
@@ -53,6 +55,12 @@ void set_sample(int idx, float *data, uint32_t len, uint8_t root_note,
 }
 
 static inline float sample_read(sample_t *smp, double pos) {
+	if (smp->flags & PL_SYNTH_SAMPLE_REVERSE) {
+		// play back-to-front; loop points are interpreted in the reversed
+		// coordinate space
+		pos = (double)smp->len - 1.0 - pos;
+		if (pos < 0) { return 0; }
+	}
 	uint32_t end = smp->loop_end > smp->loop_start ? smp->loop_end : smp->len;
 	if (smp->loop_end > smp->loop_start && pos >= smp->loop_end) {
 		double span = (double)(smp->loop_end - smp->loop_start);
@@ -63,7 +71,32 @@ static inline float sample_read(sample_t *smp, double pos) {
 	if (i0 >= smp->len) { return 0; }
 	uint32_t i1 = i0 + 1;
 	if (i1 >= end) { i1 = smp->loop_end > smp->loop_start ? smp->loop_start : i0; }
-	return smp->data[i0] + (smp->data[i1] - smp->data[i0]) * (float)(pos - i0);
+	float v = smp->data[i0] + (smp->data[i1] - smp->data[i0]) * (float)(pos - i0);
+
+	// crossfade the tail of the loop region with the material leading into
+	// loop_start, so arbitrary loop points wrap without a click. Fades up to
+	// 64 samples, limited by what exists before loop_start.
+	if (smp->loop_end > smp->loop_start) {
+		uint32_t span = smp->loop_end - smp->loop_start;
+		uint32_t xf = span >> 2;
+		if (xf > 64) { xf = 64; }
+		if (xf > smp->loop_start) { xf = smp->loop_start; }
+		if (xf && pos >= (double)(smp->loop_end - xf)) {
+			float t = (float)((pos - (smp->loop_end - xf)) / xf);
+			double ppos = pos - span;
+			uint32_t p0 = (uint32_t)ppos;
+			float pv = smp->data[p0] + (smp->data[p0 + 1] - smp->data[p0]) * (float)(ppos - p0);
+			v += (pv - v) * t;
+		}
+	}
+	return v;
+}
+
+// Reseed the noise oscillator per note (from the cell and its position) so
+// every render of the same note is identical; see c/pl_synth.h
+// PL_SYNTH_DETERMINISTIC_NOISE
+void set_det_noise(int on) {
+	det_noise = on;
 }
 
 void init() {
@@ -120,6 +153,11 @@ void gen(
 	uint8_t lfo_amt_p,
 	uint8_t lfo_waveform
 ) {
+	if (det_noise) {
+		rand_state = 0xd8f554a5u ^ (cell * 2654435761u) ^ ((uint32_t)write_pos * 40503u);
+		if (!rand_state) { rand_state = 0xd8f554a5u; }
+	}
+
 	// A pattern cell packs note | velocity << 8 | offset << 16 | duration << 24;
 	// a plain note number is a valid cell (see c/pl_synth.h)
 	int note = cell & 0xff;
@@ -149,7 +187,9 @@ void gen(
 	float high = 0;
 
 	float inv_attack = 1.0f / env_attack;
-	float inv_release = 1.0f / env_release;
+	// env_release = 1 would yield 0 * inf = NaN on the first release sample;
+	// treat it as instantaneous instead
+	float inv_release = env_release > 1 ? 1.0f / env_release : 1.0f;
 	float lfo_amt = lfo_amt_p / 512.0f;
 	float pan_amt = fx_pan_amt_p / 512.0f;
 
@@ -171,6 +211,16 @@ void gen(
 	double osc0_off = osc0_smp ? offset * (double)osc0_smp->len * (1.0 / 256.0) : 0;
 	double osc1_off = osc1_smp ? offset * (double)osc1_smp->len * (1.0 / 256.0) : 0;
 
+	// wavetable pitch glide: start offset/4 semitones away, slide to the note
+	// across the attack. The loop below runs backwards in time, so the glide
+	// factor multiplies up from 1 (post-attack) to its start value at j = 0.
+	float glide = 1;
+	float glide_step = 1;
+	if (offset && env_attack && (!osc0_is_smp || !osc1_is_smp)) {
+		float glide_start = js_powf(1.059463094f, (int8_t)offset * 0.25f);
+		glide_step = js_powf(glide_start, 1.0f / (float)env_attack);
+	}
+
 	int num_samples = env_attack + env_sustain + env_release - 1;
 	
 	for (int j = num_samples; j >= 0; j--) {
@@ -187,6 +237,7 @@ void gen(
 		// Envelope
 		if (j < env_attack) {
 			envelope = (float)j * inv_attack;
+			glide *= glide_step;
 		}
 		else if (j >= env_attack + env_sustain) {
 			envelope -= (float)(j - env_attack - env_sustain) * inv_release;
@@ -199,7 +250,7 @@ void gen(
 			}
 		}
 		else {
-			temp_f = osc0_freq;
+			temp_f = osc0_freq * glide;
 			if (lfo_osc0_freq) {
 				temp_f *= lfor;
 			}
@@ -217,7 +268,7 @@ void gen(
 			}
 		}
 		else {
-			temp_f = osc1_freq;
+			temp_f = osc1_freq * glide;
 			if (osc1_xenv) {
 				temp_f *= envelope * envelope;
 			}
