@@ -148,6 +148,13 @@ typedef struct {
 	// are clamped. Tracks with different pattern_rows advance through their
 	// sequences at different rates, allowing polymetric arrangements.
 	uint32_t pattern_rows;
+
+	// Mixer stage, applied after the track is rendered: volume scales the
+	// track (0 = full, like velocity), pan positions it (0 or 128 = center,
+	// 1 = hard left, 255 = hard right). Instrument env_master stays the
+	// patch's own gain; these are for balancing tracks against each other.
+	uint8_t volume;
+	uint8_t pan;
 } pl_synth_track_t;
 
 typedef struct {
@@ -543,8 +550,13 @@ int pl_synth_song(pl_synth_song_t *song, int16_t *samples, int16_t *temp_samples
 			pl_synth_apply_delay(temp_samples, len, delay_shift, delay_amount);
 		}
 
-		for (int i = 0; i < len_2; i++) {
-			samples[i] = pl_synth_clamp_s16(samples[i] + (int)temp_samples[i]);
+		int vol = track->volume ? track->volume : 255;
+		int pan = track->pan ? track->pan : 128;
+		int gain_l = ((pan <= 128 ? 256 : (256 - pan) * 2) * vol) / 255;
+		int gain_r = ((pan >= 128 ? 256 : pan * 2) * vol) / 255;
+		for (int i = 0; i < len_2; i += 2) {
+			samples[i]     = pl_synth_clamp_s16(samples[i]     + ((temp_samples[i]     * gain_l) >> 8));
+			samples[i + 1] = pl_synth_clamp_s16(samples[i + 1] + ((temp_samples[i + 1] * gain_r) >> 8));
 		}
 	}
 	return len;
