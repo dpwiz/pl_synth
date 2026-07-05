@@ -154,6 +154,10 @@ typedef struct {
 	uint32_t row_len;
 	uint8_t num_tracks;
 	pl_synth_track_t *tracks;
+
+	// Shuffle: notes on odd rows trigger late by swing/256ths of a row
+	// (0 = straight; 85 ~= triplet swing at two rows per beat)
+	uint8_t swing;
 } pl_synth_song_t;
 
 typedef struct {
@@ -495,7 +499,8 @@ int pl_synth_song_len(pl_synth_song_t *song) {
 			: 0;
 
 		int track_samples = track->sequence_len * song->row_len * rows +
-			pl_synth_instrument_len(&track->synth, song->row_len) + sustain_ext;
+			pl_synth_instrument_len(&track->synth, song->row_len) + sustain_ext +
+			((song->swing * song->row_len) >> 8);
 
 		if (track_samples > num_samples) {
 			num_samples = track_samples;
@@ -515,6 +520,7 @@ int pl_synth_song(pl_synth_song_t *song, int16_t *samples, int16_t *temp_samples
 		int rows = pl_synth_track_rows(track);
 		memset(temp_samples, 0, sizeof(int16_t) * len_2);
 
+		int swing_shift = (song->swing * song->row_len) >> 8;
 		for (int si = 0; si < track->sequence_len; si++) {
 			int write_pos = song->row_len * si * rows;
 			int pi = track->sequence[si];
@@ -523,7 +529,8 @@ int pl_synth_song(pl_synth_song_t *song, int16_t *samples, int16_t *temp_samples
 				for (int row = 0; row < rows; row++) {
 					uint32_t cell = pattern[row];
 					if (cell & 0xff) {
-						pl_synth_gen(temp_samples, write_pos, song->row_len, cell, &track->synth);
+						int late = ((si * rows + row) & 1) ? swing_shift : 0;
+						pl_synth_gen(temp_samples, write_pos + late, song->row_len, cell, &track->synth);
 					}
 					write_pos += song->row_len;
 				}
