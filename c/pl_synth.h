@@ -74,6 +74,12 @@ extern "C" {
 	#define PL_SYNTH_PATTERN_ROWS 32
 #endif
 
+// Define PL_SYNTH_DETERMINISTIC_NOISE to reseed the noise oscillator per
+// note (from the cell and its position): every hit of the same note sounds
+// identical, and a track renders the same solo as in the full song. By
+// default the noise generator runs freely across notes and tracks, so each
+// hit gets different grains but renders depend on the render order.
+
 #define PL_SYNTH_TAB_SIZE (sizeof(float) * PL_SYNTH_TAB_LEN * 4)
 #define PL_SYNTH_SAMPLE_FIXED_RATE 1
 #define PL_SYNTH_SAMPLE_REVERSE 2
@@ -326,6 +332,10 @@ static inline int pl_synth_clamp_s16(int v) {
 }
 
 static void pl_synth_gen(int16_t *samples, int write_pos, int row_len, uint32_t cell, pl_synth_t *s) {
+	#ifdef PL_SYNTH_DETERMINISTIC_NOISE
+		pl_synth_rand = 0xd8f554a5u ^ (cell * 2654435761u) ^ ((uint32_t)write_pos * 40503u);
+		if (!pl_synth_rand) { pl_synth_rand = 0xd8f554a5u; }
+	#endif
 	int note = cell & 0xff;
 	int velocity = (cell >> 8) & 0xff;
 	int offset = (cell >> 16) & 0xff;
