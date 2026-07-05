@@ -1,0 +1,9 @@
+*.wav
+*.mp3
+*.ogg
+.*
+!.gitignore
+c/example
+c/example_extras
+wasm/pl_synth.wasm
+wasm/pl_synth_wasm.js

@@ -22,6 +22,8 @@ SAMPLER_SRC=c/example_sampler.c c/pl_synth.h
 SAMPLER_BIN=c/example_sampler
 BREAKBEAT_SRC=c/example_breakbeat.c c/pl_synth.h
 BREAKBEAT_BIN=c/example_breakbeat
+EXTRAS_SRC=c/example_extras.c c/pl_synth.h
+EXTRAS_BIN=c/example_extras
 
 .PHONY: all clean
 
@@ -55,6 +57,11 @@ $(SAMPLER_BIN): $(SAMPLER_SRC)
 # Target: Compiled breakbeat example; needs sample wavs in samples/, see above
 $(BREAKBEAT_BIN): $(BREAKBEAT_SRC)
 	$(CC) $< $(CFLAGS) $(LDFLAGS) -o $@
+
+# Target: Compiled "wide note" feature demo; self-contained (procedural
+# samples), renders example_extras.wav for example_extras.html
+$(EXTRAS_BIN): $(EXTRAS_SRC)
+	$(CC) $< $(CFLAGS) -DPL_SYNTH_DETERMINISTIC_NOISE $(LDFLAGS) -o $@
 
 # Clean up generated files
 clean:
